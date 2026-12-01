@@ -39,6 +39,18 @@
     GET    /projects/{id}/deliveries             运营查全部历史交片版本
     GET    /deliveries/{id}                      交片版本详情（每项确切产物 + 结算单）
 
+在线渲染批次（在线工作机按依赖领活）：
+
+    POST   /grants/{id}/batches                  创建批次 {budget, tasks:[{number, fee_cap, prerequisites?}]}
+    GET    /grants/{id}/batches                  列出赠额下批次
+    GET    /batches/{id}                         批次详情（生命周期/预算/任务状态/产物/租约）
+    POST   /batches/{id}/budget                  追加预算 {amount}
+    POST   /batches/{id}/cancel                  取消运行中批次 {reason?}
+    POST   /batches/{id}/claims                  工作机领活 {worker_id?}（无可领任务 available=false）
+    GET    /leases/{id}                          租约详情（含到期时间与状态）
+    POST   /leases/{id}/complete                 上报完成 {amount, artifact_ref}（同租约重放幂等）
+    GET    /batches/{id}/charges                 批次已确认扣费单
+
 金额一律为正整数（最小赠额单位），避免浮点误差。
 错误码：404 not_found / 409 conflict / 422 validation_error。
 """
@@ -119,6 +131,19 @@ ROUTES: list[tuple[str, list[str], Callable, int]] = [
     ("GET", ["projects", "{id}", "delivery"], lambda s, p, b: s.delivery_status(p["id"]), 200),
     ("GET", ["projects", "{id}", "deliveries"], lambda s, p, b: {"deliveries": s.list_deliveries(p["id"])}, 200),
     ("GET", ["deliveries", "{id}"], lambda s, p, b: s.delivery_version_view(p["id"]), 200),
+    # ---------------- 在线渲染批次 ----------------
+    ("POST", ["grants", "{id}", "batches"], lambda s, p, b: s.create_batch(
+        p["id"], b["budget"], b["tasks"]), 201),
+    ("GET", ["grants", "{id}", "batches"], lambda s, p, b: {"batches": s.list_batches(p["id"])}, 200),
+    ("GET", ["batches", "{id}"], lambda s, p, b: s.batch_view(p["id"]), 200),
+    ("POST", ["batches", "{id}", "budget"], lambda s, p, b: s.add_batch_budget(p["id"], b["amount"]), 200),
+    ("POST", ["batches", "{id}", "cancel"], lambda s, p, b: s.cancel_batch(p["id"], b.get("reason", "producer_cancelled")), 200),
+    ("POST", ["batches", "{id}", "claims"], lambda s, p, b: s.claim_task(p["id"], b.get("worker_id")), 200),
+    ("GET", ["leases", "{id}"], lambda s, p, b: s.lease_view(p["id"]), 200),
+    ("POST", ["leases", "{id}", "complete"], lambda s, p, b: s.complete_lease(
+        p["id"], b["amount"], b["artifact_ref"]), 200),
+    ("GET", ["batches", "{id}", "charges"], lambda s, p, b: {"charges": s.list_batch_charges(p["id"])}, 200),
+    ("GET", ["charges", "{id}"], lambda s, p, b: s.get_charge(p["id"]), 200),
 ]
 
 
@@ -220,14 +245,22 @@ def make_server(
     port: int = 0,
     service: Optional[CreditService] = None,
     storage_path: Optional[str] = None,
+    lease_ttl_seconds: int = 300,
+    now_fn=None,
 ):
     """构造可注入服务实例的 HTTP server；port=0 时由系统分配端口。
 
     ``storage_path`` 指定后，服务状态持久化到该 JSON 文件，
-    用同一路径重启即可恢复（含未发布草稿、停发状态与历史交片）。
+    用同一路径重启即可恢复（含未发布草稿、停发状态、历史交片、
+    在线批次预算、租约原到期时间、任务结果与扣费回执）。
+    ``lease_ttl_seconds`` 配置在线批次租约的服务端期限。
     """
     if service is None:
-        service = CreditService(storage_path=storage_path)
+        service = CreditService(
+            storage_path=storage_path,
+            lease_ttl_seconds=lease_ttl_seconds,
+            now_fn=now_fn,
+        )
 
     handler = type("BoundCreditHTTPHandler", (CreditHTTPHandler,), {"service": service})
     httpd = ThreadingHTTPServer((host, port), handler)

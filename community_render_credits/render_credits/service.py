@@ -52,8 +52,10 @@ from __future__ import annotations
 import json
 import os
 import threading
-from typing import Any, Optional
+from datetime import datetime, timezone
+from typing import Any, Callable, Optional
 
+from .batches import BatchMixin
 from .common import (  # noqa: F401  （ re-export，保持既有导入路径可用 ）
     ConflictError,
     NotFoundError,
@@ -65,12 +67,27 @@ from .common import (  # noqa: F401  （ re-export，保持既有导入路径可
 from .delivery import DeliveryMixin
 
 
-class CreditService(DeliveryMixin):
-    """线程安全的赠额 + 交片服务；可选 JSON 文件持久化。"""
+class CreditService(BatchMixin, DeliveryMixin):
+    """线程安全的赠额 + 在线批次 + 交片服务；可选 JSON 文件持久化。
 
-    def __init__(self, storage_path: Optional[str] = None) -> None:
+    ``lease_ttl_seconds`` 是在线批次租约的服务端期限；``now_fn`` 注入时钟
+    （默认 UTC 当前时间），测试可注入可控时钟验证租约到期与重启行为。
+    """
+
+    def __init__(
+        self,
+        storage_path: Optional[str] = None,
+        lease_ttl_seconds: int = 300,
+        now_fn: Optional[Callable[[], datetime]] = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._storage_path = storage_path
+        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        if isinstance(lease_ttl_seconds, bool) or not isinstance(
+            lease_ttl_seconds, int
+        ) or lease_ttl_seconds <= 0:
+            raise ValidationError("lease_ttl_seconds 必须是正整数")
+        self.lease_ttl_seconds = lease_ttl_seconds
         self.accounts: dict[str, dict] = {}
         self.projects: dict[str, dict] = {}
         self.grants: dict[str, dict] = {}
@@ -79,6 +96,8 @@ class CreditService(DeliveryMixin):
         self.rejections: dict[str, dict] = {}
         # (credential_id, idempotency_key) -> charge_id 或 rejection_id
         self._idem: dict[tuple[str, str], dict] = {}
+        # 在线渲染批次子系统状态（含任务、租约、扣费引用）
+        self.batches: dict[str, dict] = {}
         # 交片子系统状态
         self.delivery_items: dict[str, dict] = {}
         self.candidates: dict[str, dict] = {}
@@ -87,6 +106,13 @@ class CreditService(DeliveryMixin):
         self.delivery_state: dict[str, dict] = {}
         if storage_path and os.path.exists(storage_path):
             self._load_snapshot()
+
+    def _now_dt(self) -> datetime:
+        """当前时钟（可注入）；租约到期判定统一走这里。"""
+        now = self._now_fn()
+        if now.tzinfo is None:  # 归一化为带时区时间，保证可比较
+            now = now.replace(tzinfo=timezone.utc)
+        return now
 
     # ------------------------------------------------------------------ #
     # 基础资料
@@ -359,6 +385,8 @@ class CreditService(DeliveryMixin):
                 **dict(grant),
                 "available": self._grant_available(grant_id),
                 "encumbered": self._grant_encumbered(grant_id),
+                "encumbered_credentials": self._credential_encumbered(grant_id),
+                "encumbered_batches": self._batch_encumbered(grant_id),
             }
 
     def credential_view(self, credential_id: str) -> dict:
@@ -415,7 +443,7 @@ class CreditService(DeliveryMixin):
 
     def _snapshot(self) -> dict:
         return {
-            "schema": 1,
+            "schema": 2,
             "accounts": self.accounts,
             "projects": self.projects,
             "grants": self.grants,
@@ -426,6 +454,8 @@ class CreditService(DeliveryMixin):
                 {"credential_id": cred_id, "key": key, **ref}
                 for (cred_id, key), ref in self._idem.items()
             ],
+            "batches": self.batches,
+            "lease_ttl_seconds": self.lease_ttl_seconds,
             "delivery_items": self.delivery_items,
             "candidates": self.candidates,
             "drafts": self.drafts,
@@ -463,6 +493,10 @@ class CreditService(DeliveryMixin):
         self.drafts = data.get("drafts", {})
         self.delivery_versions = data.get("delivery_versions", {})
         self.delivery_state = data.get("delivery_state", {})
+        self.batches = data.get("batches", {})
+        # 租约期限以快照内保存的为准；旧快照（schema 1）缺省时沿用构造默认。
+        if "lease_ttl_seconds" in data:
+            self.lease_ttl_seconds = data["lease_ttl_seconds"]
 
     # ------------------------------------------------------------------ #
     # 内部计算
@@ -498,7 +532,16 @@ class CreditService(DeliveryMixin):
         return cred
 
     def _grant_encumbered(self, grant_id: str) -> int:
-        """活跃凭据上尚未消费的 cap 之和（机器离线也不释放）。"""
+        """已授权但尚未消费的额度：活跃离线凭据剩余 cap + 运行中批次未结算预算。
+
+        机器离线也不释放凭据额度；批次预算划入后同样不能被撤回/再授权占用。
+        """
+        return (
+            self._credential_encumbered(grant_id)
+            + self._batch_encumbered(grant_id)
+        )
+
+    def _credential_encumbered(self, grant_id: str) -> int:
         total = 0
         for cred in self.credentials.values():
             if cred["grant_id"] == grant_id and cred["status"] == "active":
@@ -559,12 +602,57 @@ class CreditService(DeliveryMixin):
 
             for cred in self.credentials.values():
                 assert cred["charged"] <= cred["cap"], f"凭据 {cred['id']} 扣费超过 cap"
-                grant = self.grants[cred["grant_id"]]
-                charged_on_grant = sum(
+
+            # grant.consumed == 离线凭据扣费 + 在线批次结算费用
+            for grant in self.grants.values():
+                cred_charged = sum(
                     c["charged"]
                     for c in self.credentials.values()
                     if c["grant_id"] == grant["id"]
                 )
-                assert charged_on_grant == grant["consumed"], (
-                    f"grant {grant['id']} consumed 与凭据扣费不一致"
+                batch_settled = sum(
+                    b["settled_total"]
+                    for b in self.batches.values()
+                    if b["grant_id"] == grant["id"]
                 )
+                assert cred_charged + batch_settled == grant["consumed"], (
+                    f"grant {grant['id']} consumed 与凭据/批次扣费不一致"
+                )
+
+            # 批次恒等式：预算 = 已结算 + 有效租约预留 + 批次内剩余可用
+            # （已结束批次另要求未用额度已全额退回赠额）
+            for batch in self.batches.values():
+                reserved = self._batch_reserved(batch)
+                assert (
+                    batch["settled_total"] + reserved <= batch["budget"]
+                ), f"批次 {batch['id']} 结算+预留超过预算"
+                active_leases = [
+                    l for l in batch["leases"].values() if l["status"] == "active"
+                ]
+                leased_tasks = [
+                    t for t in batch["tasks"].values() if t["status"] == "leased"
+                ]
+                assert len(active_leases) == len(leased_tasks), (
+                    f"批次 {batch['id']} 有效租约与 leased 任务不一一对应"
+                )
+                assert {l["id"] for l in active_leases} == {
+                    t["lease_id"] for t in leased_tasks
+                }, f"批次 {batch['id']} 租约与任务引用不一致"
+                if batch["status"] != "running":
+                    assert not active_leases, f"批次 {batch['id']} 结束后仍有有效租约"
+                    assert batch["returned_amount"] == (
+                        batch["budget"] - batch["settled_total"]
+                    ), f"批次 {batch['id']} 未用额度未全额退回赠额"
+                # 每个有效租约预留的恰是该任务的费用上限
+                for lease in active_leases:
+                    task = batch["tasks"][lease["task_key"]]
+                    assert lease["fee_cap"] == task["fee_cap"]
+                # 已结算任务都带扣费单，且扣费单与结算记录一致
+                for task in batch["tasks"].values():
+                    if task["status"] == "settled":
+                        st = task["settlement"]
+                        charge = self.charges.get(st["charge_id"])
+                        assert charge is not None, f"批次 {batch['id']} 结算缺扣费单"
+                        assert charge["amount"] == st["amount"]
+                        assert charge["artifact_ref"] == st["artifact_ref"]
+                        assert charge["amount"] <= task["fee_cap"]
