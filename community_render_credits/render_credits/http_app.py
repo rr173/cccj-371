@@ -3,22 +3,44 @@
 路由
 ====
 
-POST /accounts                       创建账户
-POST /projects                       创建项目
-POST /grants                         账户给项目保留赠额
-POST /grants/{id}/revoke             撤回未使用额度
-POST /grants/{id}/credentials        给离线工作机授权有限额度
-GET  /grants/{id}/credentials        列出赠额下的凭据
-GET  /credentials/{id}               凭据详情
-POST /credentials/{id}/return        工作机明确交回
-POST /credentials/{id}/close         运营强制关闭
-POST /credentials/{id}/completions   上报任务完成（confirmed=扣费 / rejected=拒绝凭证）
-GET  /credentials/{id}/charges       已确认费用
-GET  /credentials/{id}/rejections    拒绝凭证
-GET  /grants/{id}                    赠额详情
-GET  /accounts/{id}                  账户详情
+资金（既有接口，含义不变）：
+
+    POST /accounts                       创建账户
+    POST /projects                       创建项目
+    POST /grants                         账户给项目保留赠额
+    GET  /grants/{id}                    赠额三态详情
+    POST /grants/{id}/revoke             撤回未使用额度
+    POST /grants/{id}/credentials        给离线工作机授权有限额度
+    GET  /grants/{id}/credentials        列出赠额下的凭据
+    GET  /credentials/{id}               凭据详情
+    POST /credentials/{id}/return        工作机明确交回
+    POST /credentials/{id}/close         运营强制关闭
+    POST /credentials/{id}/completions   上报任务完成（confirmed=扣费 / rejected=拒绝凭证）
+    GET  /credentials/{id}/charges       已确认费用
+    GET  /credentials/{id}/rejections    拒绝凭证
+    GET  /accounts/{id}                  账户详情
+
+交片（成片交付）：
+
+    POST   /projects/{id}/delivery-items         定义交付项 {name, kind?}
+    GET    /projects/{id}/delivery-items         列出交付项
+    POST   /delivery-items/{id}/candidates       登记候选产物 {charge_id, upstream_candidate_ids?}
+    GET    /delivery-items/{id}/candidates       列出该交付项的候选
+    GET    /candidates/{id}                      候选详情
+    POST   /candidates/{id}/approve              审片员通过候选
+    POST   /candidates/{id}/revoke               永久撤销已通过候选 {reason?}
+    POST   /projects/{id}/drafts                 起草稿 {base_version_id?}（首次为空草稿）
+    GET    /projects/{id}/drafts                 列出草稿
+    GET    /drafts/{id}                          草稿详情（含选择与上次发布失败原因）
+    PUT    /drafts/{id}/selections/{item_id}     为交付项选择候选 {candidate_id}
+    DELETE /drafts/{id}/selections/{item_id}     撤销该项改动（回到未改状态）
+    POST   /drafts/{id}/publish                  三路合并发布（成功 201；同草稿重发 200 返回原版本）
+    GET    /projects/{id}/delivery               接收方视图：delivering / suspended / none
+    GET    /projects/{id}/deliveries             运营查全部历史交片版本
+    GET    /deliveries/{id}                      交片版本详情（每项确切产物 + 结算单）
 
 金额一律为正整数（最小赠额单位），避免浮点误差。
+错误码：404 not_found / 409 conflict / 422 validation_error。
 """
 
 from __future__ import annotations
@@ -28,15 +50,80 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-from .service import ConflictError, CreditService, NotFoundError, ServiceError, ValidationError
+from .common import ServiceError, ValidationError
+from .service import CreditService
 
 
 def _split_path(path: str) -> list[str]:
     return [seg for seg in urlparse(path).path.split("/") if seg]
 
 
+def _match(pattern: list[str], parts: list[str]) -> Optional[dict]:
+    """按段匹配路由模式；``{name}`` 段捕获为路径参数。"""
+    if len(pattern) != len(parts):
+        return None
+    params: dict[str, str] = {}
+    for pat, part in zip(pattern, parts):
+        if pat.startswith("{") and pat.endswith("}"):
+            params[pat[1:-1]] = part
+        elif pat != part:
+            return None
+    return params
+
+
+def _publish(service: CreditService, params: dict, body: dict):
+    view, created = service.publish_draft(params["id"])
+    return view, (201 if created else 200)
+
+
+# (method, 路径模式, handler(service, params, body) -> payload 或 (payload, status), 默认状态码)
+ROUTES: list[tuple[str, list[str], Callable, int]] = [
+    # ---------------- 资金（既有接口，含义不变） ----------------
+    ("POST", ["accounts"], lambda s, p, b: s.create_account(b["name"], b["balance"]), 201),
+    ("POST", ["projects"], lambda s, p, b: s.create_project(b["name"]), 201),
+    ("POST", ["grants"], lambda s, p, b: s.create_grant(b["account_id"], b["project_id"], b["amount"]), 201),
+    ("GET", ["grants", "{id}"], lambda s, p, b: s.grant_view(p["id"]), 200),
+    ("POST", ["grants", "{id}", "revoke"], lambda s, p, b: s.revoke_grant(p["id"], b["amount"]), 200),
+    ("POST", ["grants", "{id}", "credentials"], lambda s, p, b: s.issue_credential(p["id"], b["cap"], b["machine_name"]), 201),
+    ("GET", ["grants", "{id}", "credentials"], lambda s, p, b: {"credentials": s.list_credentials(p["id"])}, 200),
+    ("GET", ["credentials", "{id}"], lambda s, p, b: s.credential_view(p["id"]), 200),
+    ("POST", ["credentials", "{id}", "return"], lambda s, p, b: s.return_credential(p["id"]), 200),
+    ("POST", ["credentials", "{id}", "close"], lambda s, p, b: s.close_credential(p["id"], b.get("reason", "operator_force_close")), 200),
+    ("POST", ["credentials", "{id}", "completions"], lambda s, p, b: s.report_completion(
+        credential_id=p["id"],
+        task_id=b["task_id"],
+        amount=b["amount"],
+        idempotency_key=b.get("idempotency_key"),
+        artifact_ref=b.get("artifact_ref"),
+        processed_at=b.get("processed_at"),
+    ), 200),
+    ("GET", ["credentials", "{id}", "charges"], lambda s, p, b: {"charges": s.list_charges(p["id"])}, 200),
+    ("GET", ["credentials", "{id}", "rejections"], lambda s, p, b: {"rejections": s.list_rejections(p["id"])}, 200),
+    ("GET", ["accounts", "{id}"], lambda s, p, b: s.account_view(p["id"]), 200),
+    # ---------------- 交片：交付项与候选产物 ----------------
+    ("POST", ["projects", "{id}", "delivery-items"], lambda s, p, b: s.define_delivery_item(p["id"], b["name"], b.get("kind")), 201),
+    ("GET", ["projects", "{id}", "delivery-items"], lambda s, p, b: {"items": s.list_delivery_items(p["id"])}, 200),
+    ("POST", ["delivery-items", "{id}", "candidates"], lambda s, p, b: s.register_candidate(p["id"], b["charge_id"], b.get("upstream_candidate_ids")), 201),
+    ("GET", ["delivery-items", "{id}", "candidates"], lambda s, p, b: {"candidates": s.list_candidates(p["id"])}, 200),
+    ("GET", ["candidates", "{id}"], lambda s, p, b: s.get_candidate(p["id"]), 200),
+    ("POST", ["candidates", "{id}", "approve"], lambda s, p, b: s.approve_candidate(p["id"]), 200),
+    ("POST", ["candidates", "{id}", "revoke"], lambda s, p, b: s.revoke_candidate(p["id"], b.get("reason", "")), 200),
+    # ---------------- 交片：草稿与合并发布 ----------------
+    ("POST", ["projects", "{id}", "drafts"], lambda s, p, b: s.create_draft(p["id"], b.get("base_version_id")), 201),
+    ("GET", ["projects", "{id}", "drafts"], lambda s, p, b: {"drafts": s.list_drafts(p["id"])}, 200),
+    ("GET", ["drafts", "{id}"], lambda s, p, b: s.get_draft(p["id"]), 200),
+    ("PUT", ["drafts", "{id}", "selections", "{item_id}"], lambda s, p, b: s.set_draft_selection(p["id"], p["item_id"], b["candidate_id"]), 200),
+    ("DELETE", ["drafts", "{id}", "selections", "{item_id}"], lambda s, p, b: s.clear_draft_selection(p["id"], p["item_id"]), 200),
+    ("POST", ["drafts", "{id}", "publish"], _publish, 201),
+    # ---------------- 交片：接收方视图与运营历史 ----------------
+    ("GET", ["projects", "{id}", "delivery"], lambda s, p, b: s.delivery_status(p["id"]), 200),
+    ("GET", ["projects", "{id}", "deliveries"], lambda s, p, b: {"deliveries": s.list_deliveries(p["id"])}, 200),
+    ("GET", ["deliveries", "{id}"], lambda s, p, b: s.delivery_version_view(p["id"]), 200),
+]
+
+
 class CreditHTTPHandler(BaseHTTPRequestHandler):
-    server_version = "RenderCredit/1.0"
+    server_version = "RenderCredit/2.0"
 
     # 由 make_server 注入
     service: CreditService = None  # type: ignore[assignment]
@@ -71,7 +158,11 @@ class CreditHTTPHandler(BaseHTTPRequestHandler):
 
     def _handle(self, fn: Callable[[], dict], ok_status: int = 200) -> None:
         try:
-            payload = fn()
+            result = fn()
+            if isinstance(result, tuple):  # handler 可显式指定状态码
+                payload, ok_status = result
+            else:
+                payload = result
         except KeyError as exc:
             err = ValidationError(f"缺少必填字段: {exc.args[0]}", {"field": exc.args[0]})
             self._send_json(err.http_status, err.to_dict())
@@ -86,67 +177,35 @@ class CreditHTTPHandler(BaseHTTPRequestHandler):
     # 路由
     # ------------------------------------------------------------------ #
 
-    def do_GET(self) -> None:  # noqa: N802
+    def _dispatch(self, method: str) -> None:
         parts = _split_path(self.path)
-        service = self.service
-
-        if len(parts) == 2 and parts[0] == "accounts":
-            self._handle(lambda: service.account_view(parts[1]))
-        elif len(parts) == 2 and parts[0] == "grants":
-            self._handle(lambda: service.grant_view(parts[1]))
-        elif len(parts) == 2 and parts[0] == "credentials":
-            self._handle(lambda: service.credential_view(parts[1]))
-        elif len(parts) == 3 and parts[0] == "grants" and parts[2] == "credentials":
-            self._handle(lambda: {"credentials": service.list_credentials(parts[1])})
-        elif len(parts) == 3 and parts[0] == "credentials" and parts[2] == "charges":
-            self._handle(lambda: {"charges": service.list_charges(parts[1])})
-        elif len(parts) == 3 and parts[0] == "credentials" and parts[2] == "rejections":
-            self._handle(lambda: {"rejections": service.list_rejections(parts[1])})
+        if method in ("POST", "PUT"):
+            body = self._read_json_safe()
+            if body is None:
+                return  # 错误响应已在 _read_json_safe 内发出
         else:
-            self._send_json(404, {"error": "not_found", "message": "未知路由", "details": {"path": self.path}})
+            body = {}
+        for route_method, pattern, handler, ok_status in ROUTES:
+            if route_method != method:
+                continue
+            params = _match(pattern, parts)
+            if params is None:
+                continue
+            self._handle(lambda: handler(self.service, params, body), ok_status)
+            return
+        self._send_json(404, {"error": "not_found", "message": "未知路由", "details": {"path": self.path}})
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
 
     def do_POST(self) -> None:  # noqa: N802
-        parts = _split_path(self.path)
-        service = self.service
-        body = self._read_json_safe()
-        if body is None:
-            return  # 错误响应已在 _read_json_safe 内发出
+        self._dispatch("POST")
 
-        if parts == ["accounts"]:
-            self._handle(lambda: service.create_account(body["name"], body["balance"]), 201)
-        elif parts == ["projects"]:
-            self._handle(lambda: service.create_project(body["name"]), 201)
-        elif parts == ["grants"]:
-            self._handle(
-                lambda: service.create_grant(body["account_id"], body["project_id"], body["amount"]),
-                201,
-            )
-        elif len(parts) == 3 and parts[0] == "grants" and parts[2] == "revoke":
-            self._handle(lambda: service.revoke_grant(parts[1], body["amount"]))
-        elif len(parts) == 3 and parts[0] == "grants" and parts[2] == "credentials":
-            self._handle(
-                lambda: service.issue_credential(parts[1], body["cap"], body["machine_name"]),
-                201,
-            )
-        elif len(parts) == 3 and parts[0] == "credentials" and parts[2] == "return":
-            self._handle(lambda: service.return_credential(parts[1]))
-        elif len(parts) == 3 and parts[0] == "credentials" and parts[2] == "close":
-            self._handle(
-                lambda: service.close_credential(parts[1], body.get("reason", "operator_force_close"))
-            )
-        elif len(parts) == 3 and parts[0] == "credentials" and parts[2] == "completions":
-            self._handle(
-                lambda: service.report_completion(
-                    credential_id=parts[1],
-                    task_id=body["task_id"],
-                    amount=body["amount"],
-                    idempotency_key=body.get("idempotency_key"),
-                    artifact_ref=body.get("artifact_ref"),
-                    processed_at=body.get("processed_at"),
-                )
-            )
-        else:
-            self._send_json(404, {"error": "not_found", "message": "未知路由", "details": {"path": self.path}})
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
 
     def _read_json_safe(self) -> Optional[dict]:
         try:
@@ -156,9 +215,19 @@ class CreditHTTPHandler(BaseHTTPRequestHandler):
             return None
 
 
-def make_server(host: str = "127.0.0.1", port: int = 0, service: Optional[CreditService] = None):
-    """构造可注入服务实例的 HTTP server；port=0 时由系统分配端口。"""
-    service = service or CreditService()
+def make_server(
+    host: str = "127.0.0.1",
+    port: int = 0,
+    service: Optional[CreditService] = None,
+    storage_path: Optional[str] = None,
+):
+    """构造可注入服务实例的 HTTP server；port=0 时由系统分配端口。
+
+    ``storage_path`` 指定后，服务状态持久化到该 JSON 文件，
+    用同一路径重启即可恢复（含未发布草稿、停发状态与历史交片）。
+    """
+    if service is None:
+        service = CreditService(storage_path=storage_path)
 
     handler = type("BoundCreditHTTPHandler", (CreditHTTPHandler,), {"service": service})
     httpd = ThreadingHTTPServer((host, port), handler)

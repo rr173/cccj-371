@@ -1,4 +1,4 @@
-"""本地启动入口：python -m render_credits.server --host 127.0.0.1 --port 8080"""
+"""本地启动入口：python -m render_credits.server --host 127.0.0.1 --port 8080 [--storage state.json]"""
 
 from __future__ import annotations
 
@@ -11,11 +11,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="社区渲染赠额服务（本地 HTTP）")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--storage",
+        default=None,
+        help="状态存储文件（JSON）。指定后每次变更原子落盘，用同一路径重启即恢复全部状态"
+        "（含未发布草稿、停发状态与历史交片及其结算单）；不指定则为纯内存运行。",
+    )
     args = parser.parse_args()
 
-    httpd, _ = make_server(args.host, args.port)
+    httpd, _ = make_server(args.host, args.port, storage_path=args.storage)
     host, port = httpd.server_address
     print(f"社区渲染赠额服务已启动: http://{host}:{port}")
+    if args.storage:
+        print(f"状态存储: {args.storage}（重启用同一文件即可恢复）")
+    else:
+        print("状态存储: 内存（--storage 可开启持久化）")
     print("按 Ctrl+C 停止。")
     try:
         httpd.serve_forever()

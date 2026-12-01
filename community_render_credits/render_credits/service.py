@@ -33,59 +33,44 @@
       **拒绝凭证(rejection)**，绝不会从项目或其他项目再扣钱。
 * 不存在“超时自动回收”：机器长期离线且未明确交回，额度仍属于该凭据，
   发起人不能把同一笔 encumbered 额度发给别人；只能由运营强制关闭。
+
+成片交片
+========
+见 ``render_credits/delivery.py`` —— CreditService 通过 DeliveryMixin 获得
+交片能力（交付项 / 候选产物 / 审片 / 草稿三路合并发布 / 撤销停发）。
+交片与资金共用同一把锁与同一份可持久化状态；发布与撤销绝不改动扣费单或赠额。
+
+持久化
+======
+构造时传入 ``storage_path`` 后，每次状态变更都会把完整快照原子写入该
+JSON 文件（临时文件 + os.replace）。用同一路径重启即可恢复全部状态：
+账户/赠额/凭据/扣费单/拒绝凭证/幂等表，以及未发布草稿、停发状态与历史交片。
 """
 
 from __future__ import annotations
 
+import json
+import os
 import threading
-import uuid
-from datetime import datetime, timezone
 from typing import Any, Optional
 
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _new_id(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:16]}"
-
-
-class ServiceError(Exception):
-    """所有业务错误的基类，携带稳定的错误码与 HTTP 状态码。"""
-
-    code = "error"
-    http_status = 400
-
-    def __init__(self, message: str, details: Optional[dict] = None):
-        super().__init__(message)
-        self.message = message
-        self.details = details or {}
-
-    def to_dict(self) -> dict:
-        return {"error": self.code, "message": self.message, "details": self.details}
+from .common import (  # noqa: F401  （ re-export，保持既有导入路径可用 ）
+    ConflictError,
+    NotFoundError,
+    ServiceError,
+    ValidationError,
+    _new_id,
+    _now,
+)
+from .delivery import DeliveryMixin
 
 
-class NotFoundError(ServiceError):
-    code = "not_found"
-    http_status = 404
+class CreditService(DeliveryMixin):
+    """线程安全的赠额 + 交片服务；可选 JSON 文件持久化。"""
 
-
-class ConflictError(ServiceError):
-    code = "conflict"
-    http_status = 409
-
-
-class ValidationError(ServiceError):
-    code = "validation_error"
-    http_status = 422
-
-
-class CreditService:
-    """线程安全的内存版赠额服务。"""
-
-    def __init__(self) -> None:
+    def __init__(self, storage_path: Optional[str] = None) -> None:
         self._lock = threading.RLock()
+        self._storage_path = storage_path
         self.accounts: dict[str, dict] = {}
         self.projects: dict[str, dict] = {}
         self.grants: dict[str, dict] = {}
@@ -94,6 +79,14 @@ class CreditService:
         self.rejections: dict[str, dict] = {}
         # (credential_id, idempotency_key) -> charge_id 或 rejection_id
         self._idem: dict[tuple[str, str], dict] = {}
+        # 交片子系统状态
+        self.delivery_items: dict[str, dict] = {}
+        self.candidates: dict[str, dict] = {}
+        self.drafts: dict[str, dict] = {}
+        self.delivery_versions: dict[str, dict] = {}
+        self.delivery_state: dict[str, dict] = {}
+        if storage_path and os.path.exists(storage_path):
+            self._load_snapshot()
 
     # ------------------------------------------------------------------ #
     # 基础资料
@@ -111,6 +104,7 @@ class CreditService:
                 "balance": balance,
                 "created_at": _now(),
             }
+            self._persist()
             return self.account_view(account_id)
 
     def create_project(self, name: str) -> dict:
@@ -123,6 +117,7 @@ class CreditService:
                 "name": name,
                 "created_at": _now(),
             }
+            self._persist()
             return dict(self.projects[project_id])
 
     # ------------------------------------------------------------------ #
@@ -153,6 +148,7 @@ class CreditService:
                 "revoked": 0,            # 已撤回到账户余额的 available 部分
                 "created_at": _now(),
             }
+            self._persist()
             return self.grant_view(grant_id)
 
     def revoke_grant(self, grant_id: str, amount: int) -> dict:
@@ -171,6 +167,7 @@ class CreditService:
                     {"requested": amount, "revocable_available": available},
                 )
             grant["revoked"] += amount
+            self._persist()
             return self.grant_view(grant_id)
 
     # ------------------------------------------------------------------ #
@@ -206,6 +203,7 @@ class CreditService:
                 "closed_at": None,
                 "closed_reason": None,
             }
+            self._persist()
             return self.credential_view(credential_id)
 
     def return_credential(self, credential_id: str) -> dict:
@@ -220,6 +218,7 @@ class CreditService:
             cred["status"] = "returned"
             cred["closed_at"] = _now()
             cred["closed_reason"] = "worker_returned"
+            self._persist()
             return self.credential_view(credential_id)
 
     def close_credential(self, credential_id: str, reason: str = "operator_force_close") -> dict:
@@ -240,6 +239,7 @@ class CreditService:
             cred["status"] = "closed"
             cred["closed_at"] = _now()
             cred["closed_reason"] = reason or "operator_force_close"
+            self._persist()
             return self.credential_view(credential_id)
 
     # ------------------------------------------------------------------ #
@@ -309,6 +309,7 @@ class CreditService:
                         "kind": "rejection",
                         "id": rejection_id,
                     }
+                self._persist()
                 return {"outcome": "rejected", "rejection": dict(record)}
 
             # 确认扣费：encumbered -> consumed，已完成的产物与费用永久保留。
@@ -333,6 +334,7 @@ class CreditService:
                     "kind": "charge",
                     "id": charge_id,
                 }
+            self._persist()
             return {"outcome": "confirmed", "charge": dict(charge)}
 
     # ------------------------------------------------------------------ #
@@ -406,6 +408,61 @@ class CreditService:
             if rejection_id not in self.rejections:
                 raise NotFoundError("rejection 不存在", {"rejection_id": rejection_id})
             return dict(self.rejections[rejection_id])
+
+    # ------------------------------------------------------------------ #
+    # 持久化（指定 storage_path 时生效；每次变更原子落盘）
+    # ------------------------------------------------------------------ #
+
+    def _snapshot(self) -> dict:
+        return {
+            "schema": 1,
+            "accounts": self.accounts,
+            "projects": self.projects,
+            "grants": self.grants,
+            "credentials": self.credentials,
+            "charges": self.charges,
+            "rejections": self.rejections,
+            "idem": [
+                {"credential_id": cred_id, "key": key, **ref}
+                for (cred_id, key), ref in self._idem.items()
+            ],
+            "delivery_items": self.delivery_items,
+            "candidates": self.candidates,
+            "drafts": self.drafts,
+            "delivery_versions": self.delivery_versions,
+            "delivery_state": self.delivery_state,
+        }
+
+    def _persist(self) -> None:
+        """把完整状态原子写入存储文件。调用时必须持有 ``self._lock``。"""
+        if not self._storage_path:
+            return
+        tmp_path = self._storage_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(self._snapshot(), fh, ensure_ascii=False)
+        os.replace(tmp_path, self._storage_path)
+
+    def _load_snapshot(self) -> None:
+        with open(self._storage_path, encoding="utf-8") as fh:  # type: ignore[arg-type]
+            data = json.load(fh)
+        self.accounts = data.get("accounts", {})
+        self.projects = data.get("projects", {})
+        self.grants = data.get("grants", {})
+        self.credentials = data.get("credentials", {})
+        self.charges = data.get("charges", {})
+        self.rejections = data.get("rejections", {})
+        self._idem = {
+            (entry["credential_id"], entry["key"]): {
+                "kind": entry["kind"],
+                "id": entry["id"],
+            }
+            for entry in data.get("idem", [])
+        }
+        self.delivery_items = data.get("delivery_items", {})
+        self.candidates = data.get("candidates", {})
+        self.drafts = data.get("drafts", {})
+        self.delivery_versions = data.get("delivery_versions", {})
+        self.delivery_state = data.get("delivery_state", {})
 
     # ------------------------------------------------------------------ #
     # 内部计算
