@@ -42,6 +42,16 @@
 宿主类（CreditService）提供：``self._lock``、``self.grants``、
 ``self.charges``、``self.batches``、``self._persist()``、
 ``self._now_dt()``、``self.lease_ttl_seconds`` 与资金侧的校验/取值助手。
+
+质量投诉停用
+============
+被投诉立案（pending）或裁决确认缺陷（upheld）的产物**停用**。批次中：
+
+* 任一前置（含间接）产物停用的任务不得被领取；
+* 已领取但尚未结算的任务，若其行为会产出停用产物、或它（间接）依赖
+  停用产物，则不能提交新结算；
+* 停用本身不续期、不取消租约；驳回后按原到期时间与正常规则继续。
+停用集合由 CaseMixin 的 ``_suspended_artifact_refs`` 提供。
 """
 
 from __future__ import annotations
@@ -230,6 +240,18 @@ class BatchMixin:
                         {"task_number": task["number"], "reason": "leased"}
                     )
                     continue
+                # 产物停用：任一（间接）前置产物被投诉停用，任务不得领取。
+                suspension = self._task_ancestor_suspension(batch, task)
+                if suspension["case_ids"]:
+                    blocked.append(
+                        {
+                            "task_number": task["number"],
+                            "reason": "artifact_suspended",
+                            "suspended_artifact_refs": suspension["artifact_refs"],
+                            "blocking_case_ids": suspension["case_ids"],
+                        }
+                    )
+                    continue
                 unmet = [
                     batch["tasks"][p]["number"]
                     for p in task["prerequisites"]
@@ -262,6 +284,8 @@ class BatchMixin:
                 reasons = {b["reason"] for b in blocked}
                 if "budget_exhausted" in reasons:
                     reason = "budget_exhausted"
+                elif "artifact_suspended" in reasons:
+                    reason = "artifact_suspended"
                 else:
                     reason = "waiting_upstream"
                 return {
@@ -373,6 +397,20 @@ class BatchMixin:
                         "reason": "fee_cap_exceeded",
                         "amount": actual_amount,
                         "fee_cap": task["fee_cap"],
+                    },
+                )
+
+            # 产物停用：依赖（间接）停用产物的任务不能提交新结算。
+            # 重放已在前面处理，因此回溯历史不影响已成功上报的按原规则重送。
+            suspension = self._task_ancestor_suspension(batch, task)
+            if suspension["case_ids"]:
+                raise ConflictError(
+                    "任务依赖的产物已被质量投诉停用，不能提交新结算",
+                    {
+                        "reason": "artifact_suspended",
+                        "lease_id": lease_id,
+                        "suspended_artifact_refs": list(suspension["artifact_refs"]),
+                        "blocking_case_ids": list(suspension["case_ids"]),
                     },
                 )
 
@@ -620,24 +658,35 @@ class BatchMixin:
             "settlement": dict(task["settlement"]) if task["settlement"] else None,
         }
         # 派生制片人关心的细粒度状态
+        suspension = self._task_ancestor_suspension(batch, task)
+        if suspension["case_ids"]:
+            view["artifact_suspended"] = True
+            view["suspended_artifact_refs"] = suspension["artifact_refs"]
+            view["blocking_case_ids"] = suspension["case_ids"]
         if task["status"] == "settled":
             view["state"] = "settled"
         elif task["status"] == "leased":
-            view["state"] = "leased"
+            # 已领取但依赖停用产物：不能提交新结算（租约本身不续期/不取消）
+            view["state"] = (
+                "settlement_blocked" if suspension["case_ids"] else "leased"
+            )
         else:
-            unmet = [
-                p for p in task["prerequisites"]
-                if batch["tasks"][p]["status"] != "settled"
-            ]
-            if unmet:
-                view["state"] = "waiting_upstream"
+            if suspension["case_ids"]:
+                view["state"] = "blocked_artifact"
             else:
-                reserved = self._batch_reserved(batch)
-                fits = (
-                    batch["settled_total"] + reserved + task["fee_cap"]
-                    <= batch["budget"]
-                )
-                view["state"] = "ready" if fits else "blocked_budget"
+                unmet = [
+                    p for p in task["prerequisites"]
+                    if batch["tasks"][p]["status"] != "settled"
+                ]
+                if unmet:
+                    view["state"] = "waiting_upstream"
+                else:
+                    reserved = self._batch_reserved(batch)
+                    fits = (
+                        batch["settled_total"] + reserved + task["fee_cap"]
+                        <= batch["budget"]
+                    )
+                    view["state"] = "ready" if fits else "blocked_budget"
         return view
 
     def _lease_view(self, batch: dict, lease_id: str) -> dict:
@@ -655,6 +704,50 @@ class BatchMixin:
             "ended_at": lease["ended_at"],
             "end_reason": lease["end_reason"],
         }
+
+    # ------------------------------------------------------------------ #
+    # 产物停用（质量投诉）派生助手
+    # ------------------------------------------------------------------ #
+
+    def _task_ancestor_charges(self, batch: dict, task: dict) -> list[dict]:
+        """任务全部（间接）前置任务的已确认结算扣费单（按前置顺序遍历）。"""
+        seen: list[dict] = []
+        visited: set[str] = set()
+        stack = list(task["prerequisites"])
+        while stack:
+            key = stack.pop(0)
+            if key in visited:
+                continue
+            visited.add(key)
+            predecessor = batch["tasks"].get(key)
+            if predecessor is None:
+                continue
+            settlement = predecessor.get("settlement")
+            if settlement and settlement.get("charge_id"):
+                charge = self.charges.get(settlement["charge_id"])
+                if charge is not None:
+                    seen.append(charge)
+            stack.extend(predecessor["prerequisites"])
+        return seen
+
+    def _task_ancestor_suspension(self, batch: dict, task: dict) -> dict:
+        """该任务（间接）前置产物中停用的引用与案件；空集合表示可正常进行。
+
+        直接与间接依赖都能识别——沿批次任务前置图回溯，读取每个已结算前置
+        的扣费单产物；停用按产物引用匹配（同一引用重复产出也受同样限制）。
+        """
+        suspended = self._suspended_artifact_refs()
+        refs: list[str] = []
+        case_ids: list[str] = []
+        for charge in self._task_ancestor_charges(batch, task):
+            ref = charge.get("artifact_ref")
+            if ref and ref in suspended:
+                if ref not in refs:
+                    refs.append(ref)
+                for case_id in suspended[ref]:
+                    if case_id not in case_ids:
+                        case_ids.append(case_id)
+        return {"artifact_refs": refs, "case_ids": sorted(case_ids)}
 
     def _prereq_receipt(self, batch: dict, key: str) -> dict:
         task = batch["tasks"][key]

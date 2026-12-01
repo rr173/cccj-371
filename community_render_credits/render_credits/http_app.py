@@ -51,6 +51,14 @@
     POST   /leases/{id}/complete                 上报完成 {amount, artifact_ref}（同租约重放幂等）
     GET    /batches/{id}/charges                 批次已确认扣费单
 
+质量投诉案件（立案停用 / 裁决恢复或作废并退款）：
+
+    POST   /projects/{id}/cases                  立案 {charge_id, reason}
+    GET    /projects/{id}/cases                  列出项目全部案件
+    GET    /cases/{id}                           案件详情与当前状态
+    POST   /cases/{id}/adjudication              裁决 {outcome: dismiss|uphold, refund_amount?}
+                                                 （同内容重送返回原结果，改判 409）
+
 金额一律为正整数（最小赠额单位），避免浮点误差。
 错误码：404 not_found / 409 conflict / 422 validation_error。
 """
@@ -86,6 +94,18 @@ def _match(pattern: list[str], parts: list[str]) -> Optional[dict]:
 def _publish(service: CreditService, params: dict, body: dict):
     view, created = service.publish_draft(params["id"])
     return view, (201 if created else 200)
+
+
+def _file_case(service: CreditService, params: dict, body: dict):
+    view, created = service.file_case(params["id"], body["charge_id"], body["reason"])
+    return view, (201 if created else 200)
+
+
+def _adjudicate(service: CreditService, params: dict, body: dict):
+    view, replayed = service.adjudicate_case(
+        params["id"], body["outcome"], body.get("refund_amount")
+    )
+    return view, 200
 
 
 # (method, 路径模式, handler(service, params, body) -> payload 或 (payload, status), 默认状态码)
@@ -144,6 +164,11 @@ ROUTES: list[tuple[str, list[str], Callable, int]] = [
         p["id"], b["amount"], b["artifact_ref"]), 200),
     ("GET", ["batches", "{id}", "charges"], lambda s, p, b: {"charges": s.list_batch_charges(p["id"])}, 200),
     ("GET", ["charges", "{id}"], lambda s, p, b: s.get_charge(p["id"]), 200),
+    # ---------------- 质量投诉案件 ----------------
+    ("POST", ["projects", "{id}", "cases"], _file_case, 201),
+    ("GET", ["projects", "{id}", "cases"], lambda s, p, b: {"cases": s.list_cases(p["id"])}, 200),
+    ("GET", ["cases", "{id}"], lambda s, p, b: s.case_view(p["id"]), 200),
+    ("POST", ["cases", "{id}", "adjudication"], _adjudicate, 200),
 ]
 
 

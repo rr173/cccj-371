@@ -98,6 +98,53 @@
 | 发布和撤销都不能改动原扣费单或赠额 | 交片操作只读资金数据；测试快照比对 + `check_invariants` 锁定 |
 | 同一存储重启后可继续编辑草稿、查停发/当前状态、查回历史交片及结算单 | `--storage state.json` 全量快照持久化，重启即恢复 |
 
+## 需求规则 → 实现对照（质量投诉案件）
+
+| 需求 | 实现 |
+| --- | --- |
+| 用项目、带产物引用的已确认扣费单和原因立案 | `POST /projects/{id}/cases` `{charge_id, reason}`（成功 201） |
+| 在线与离线扣费单都可立案 | 离线凭据扣费与批次结算扣费都是标准 charge；案件视图标出 `kind=batch/credential` |
+| 每张单只立一次 | 同一扣费单已立过案再登记：原内容重送返回原案件（200），内容冲突 409 `filing_conflict` |
+| 可以查到案情和当前状态 | `GET /cases/{id}`（含 `status`/`artifact_status`/`charge_amount`/`adjudication`）、`GET /projects/{id}/cases` |
+| 立案后产物立即停用 | 案件 `pending` 即停用；批次领取/结算与交片取片/发布即时受限 |
+| 待裁决期间不退款 | 立案不写 `grant.refunded`，赠额可分配额度不变 |
+| 裁决可驳回投诉 | `POST /cases/{id}/adjudication` `{outcome:"dismiss"}` → 产物恢复使用 |
+| 也可确认缺陷并永久停用该产物，同时指定退回原赠额的整数金额（0 到原实付额） | `{outcome:"uphold", refund_amount}`；`refund_amount` 校验为 0..原扣费单金额的整数 |
+| 裁决完成后不能改判 | 已裁决再送：原内容返回原结果（`replayed=true`），不同结果或退款额 409 `already_adjudicated` |
+| 同一立案或裁决按原内容重送返回原结果，内容冲突拒绝 | 立案按 `(charge, reason)`，裁决按 `(outcome, refund_amount)` 幂等；否则 409 |
+| 在线批次：产物停用期间依赖它的任务不得领取，已领未结算的不能提交新结算 | `claim_task` 过滤（`reason=artifact_suspended`）；`complete_lease` 对依赖停用产物的任务 409 |
+| 直接或间接依赖都要受限，其他任务照常进行 | 沿批次任务前置图回溯已结算扣费单的产物（直接/间接）；无关任务/批次不受影响 |
+| 临时停用不续期或取消租约，驳回后按原期限与正常领活规则继续 | 停用不触碰租约记录；驳回后按原 `expires_at` 与正常领活规则继续 |
+| 已确认扣费和产物记录仍可查，已成功的上报仍可按原规则重送 | 停用只派生状态；原 charge/artifact 原样保留，同租约原内容重送返回原回执 |
+| 成片选用停用产物或选材上游有停用产物 → 暂停接收方取片 | `GET /projects/{id}/delivery` 据当前版本实际选材实时派生 `suspended` |
+| 拒绝发布同样受影响的草稿 | 发布检查在 `_merge_and_validate` 末尾做停用检查，409 `artifact_suspended` |
+| 沿候选登记的上游关系检查，也识别在线产物实际使用的批次前置产物（即使未登记为候选） | 上游闭包 + 被选/上游在线候选的批次任务前置扣费单（`source=batch_prerequisite`） |
+| 驳回后前一次交片在没有其他停发原因时恢复 | 停发状态不固化，接收方视图由「停用产物 + 已撤销候选」作为原因并集实时派生 |
+| 已有审片撤销仍有效，处理一个案件不能解除其他案件造成的停用 | 撤销候选与各案件停用都是独立原因；全部消除才恢复 |
+| 历史交片保留原样 | 历史版本只读；停用/裁决/退款不改动任何历史版本的选材 |
+| 退款只增加原赠额可重新分配的额度 | `grant.refunded` 计入可分配池；`available` 增加，可被离线授权与批次拨款重新使用 |
+| 赠额的已扣费用应反映退款后的净额 | `grant_view["consumed"]` = 净额（毛额 `consumed_gross`） |
+| 原扣费单、原凭据或批次已经用掉的授权额度都不改动 | 退款不改 charge、`credential.charged`、`batch.settled_total`、批次预算与租约 |
+| 既有离线授权和批次拨款入口可使用退回的额度 | 退款只抬高 `_grant_available`，既有入口自动可用 |
+| 并发操作等价于串行处理，裁决状态/退款/产物可用性不能只生效一部分 | 全部在一把可重入锁内完成；并发裁决测试验证仅一次入账且状态整体一致 |
+| 用已有状态文件启动及裁决后重启都应正常工作 | 快照含 `cases` 与 `refunded`；旧 schema 缺字段视为 0，可直接加载 |
+
+### 案件状态
+
+* 案件：`pending` →（裁决）→ `dismissed`（驳回，产物恢复）/ `upheld`（确认缺陷，产物永久停用）。
+* 产物派生状态：`pending` → `suspended`；`upheld` → `invalidated`；`dismissed` → `in_use`。
+* 批次任务派生状态新增：`blocked_artifact`（依赖停用产物，不可领）、`settlement_blocked`（已领但依赖停用产物，不能提交新结算）。
+
+### 退款记账（`check_invariants` 额外校验）
+
+```
+available + encumbered + (consumed - refunded) == grant.amount - revoked
+consumed（毛额） == 离线凭据扣费之和 + 在线批次 settled_total 之和
+refunded <= consumed
+```
+
+退款不触碰原扣费单、凭据 `charged`、批次 `settled_total`、租约与批次预算。
+
 ### 资金恒等式（`CreditService.check_invariants` 在测试中逐步校验）
 
 ```
@@ -225,6 +272,89 @@
 { "status": "none", "version": null }
 ```
 
+停发由当前版本的实际选材实时派生，「原因并集」包含：
+
+```json
+{
+  "status": "suspended",
+  "last_version_id": "ver_...",
+  "suspension": {
+    "reason": "artifact_suspended | candidate_revoked",
+    "suspended": true,
+    "blocking_case_ids": ["case_..."],
+    "suspended_artifact_refs": ["s3://r/..."],
+    "blocked_candidate_ids": ["cand_..."],
+    "blocking_candidate_ids": ["cand_..."],
+    "blocked_refs": [
+      { "item_id": "item_...", "candidate_id": "cand_...",
+        "hits": [ { "artifact_ref": "...", "case_ids": ["case_..."],
+                    "source": "selected_candidate | candidate_upstream | batch_prerequisite" } ] }
+    ]
+  }
+}
+```
+
+### 质量投诉案件
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/projects/{id}/cases` | 立案 `{charge_id, reason}`（成功 201；同内容重送 200 返回原案件，冲突 409） |
+| GET | `/projects/{id}/cases` | 列出项目全部案件 |
+| GET | `/cases/{id}` | 案件详情与当前状态（含产物派生状态与裁决/退款） |
+| POST | `/cases/{id}/adjudication` | 裁决 `{outcome: "dismiss" \| "uphold", refund_amount?}`；同内容重送返回原结果，改判 409 |
+
+立案响应（`replayed=false` 首次；同内容重送 `replayed=true` 返回原案件）：
+
+```json
+{
+  "id": "case_...", "project_id": "proj_...", "grant_id": "grant_...",
+  "charge_id": "chg_...", "artifact_ref": "s3://r/shot-v1.exr", "charge_amount": 100,
+  "kind": "batch | credential", "batch_id": "batch_..." , "credential_id": null,
+  "reason": "画面穿帮", "status": "pending", "artifact_status": "suspended",
+  "suspended": true, "filed_at": "...", "adjudication": null, "replayed": false
+}
+```
+
+裁决响应（`dismiss` 无退款；`uphold` 退回原赠额）：
+
+```json
+{
+  "id": "case_...", "status": "upheld", "artifact_status": "invalidated", "suspended": true,
+  "adjudication": {
+    "outcome": "uphold", "refund_amount": 80, "adjudicated_at": "...",
+    "refund": { "amount": 80, "grant_id": "grant_...", "project_id": "proj_...",
+                "charge_id": "chg_...", "applied_at": "..." }
+  },
+  "replayed": false
+}
+```
+
+裁决校验：`uphold` 必须给 `refund_amount`（0 到原实付额整数）；`dismiss` 只能缺省或 0。
+改判或内容冲突 → 409 `already_adjudicated`；立案内容冲突 → 409 `filing_conflict`。
+
+批次领活/结算因产物停用被拒：
+
+```json
+// 领活：无可领任务
+{ "available": false, "reason": "artifact_suspended",
+  "blocked": [ { "task_number": "render", "reason": "artifact_suspended",
+                 "suspended_artifact_refs": ["s3://r/layout.exr"],
+                 "blocking_case_ids": ["case_..."] } ] }
+// 结算：409
+{ "error": "conflict", "message": "...",
+  "details": { "reason": "artifact_suspended", "lease_id": "lease_...",
+               "suspended_artifact_refs": ["s3://r/layout.exr"],
+               "blocking_case_ids": ["case_..."] } }
+```
+
+赠额视图（资金侧新增字段，既有字段含义不变）：
+
+```json
+{ "amount": 5000, "consumed": 100,          // 退款后净额
+  "consumed_gross": 180, "net_consumed": 100,
+  "refunded": 80, "available": 2000, "encumbered": 2900, "revoked": 0, "...": "..." }
+```
+
 错误码：`404 not_found` / `409 conflict` / `422 validation_error`，金额必须为正整数。
 
 ## 运行
@@ -243,8 +373,8 @@ python3 -m render_credits.server --host 127.0.0.1 --port 8080 --lease-ttl 60
 #   在线批次预算、租约原到期时间、任务结果与扣费回执）
 python3 -m render_credits.server --host 127.0.0.1 --port 8080 --storage state.json
 
-# 跑全部可复跑测试（92 个用例：资金规则 + 在线批次 + 交片规则
-# + HTTP 端到端 + 并发安全 + 重启恢复）
+# 跑全部可复跑测试（133 个用例：资金规则 + 在线批次 + 交片规则
+# + 质量投诉案件 + HTTP 端到端 + 并发安全 + 重启恢复）
 ./run_tests.sh
 # 或
 python3 -m unittest discover -s tests -v
@@ -253,9 +383,14 @@ python3 -m unittest discover -s tests -v
 ## 设计说明
 
 - **领域逻辑与 HTTP 分离**：`render_credits/service.py`（资金）、
-  `render_credits/batches.py`（在线渲染批次）与
-  `render_credits/delivery.py`（交片）都是纯 Python 领域层，以 mixin 并入
+  `render_credits/batches.py`（在线渲染批次）、
+  `render_credits/delivery.py`（交片）与 `render_credits/cases.py`（质量投诉案件）
+  都是纯 Python 领域层，以 mixin 并入
   `CreditService`，可单独用于离线机本地 SDK 或持久化改造；`http_app.py` 只做协议适配。
+- **停用是派生状态，不是固化的停发表**：案件 `pending/upheld` 的产物引用
+  实时汇总为停用集合；批次领活/结算沿已结算前置扣费单回溯、交片沿候选
+  登记上游闭包与在线候选的批次前置回溯。驳回/改判只改变案件，所有受
+  影响视图（领活、结算、接收方取片、发布检查）在同一把锁内即时一致。
 - **内存存储 + 可重入锁**：线程安全（含并发上报、并发领活/结算/取消、
   并发发布/撤销/读取测试）；所有状态变更集中在带锁方法内，结果等价于某个串行顺序。
 - **持久化**：指定 `--storage` 后，每次变更把完整快照写入临时文件再

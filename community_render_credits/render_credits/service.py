@@ -40,6 +40,13 @@
 交片能力（交付项 / 候选产物 / 审片 / 草稿三路合并发布 / 撤销停发）。
 交片与资金共用同一把锁与同一份可持久化状态；发布与撤销绝不改动扣费单或赠额。
 
+质量投诉案件
+============
+见 ``render_credits/cases.py`` —— CreditService 通过 CaseMixin 获得
+立案 / 裁决 / 退款能力。被投诉的已确认产物立案后立即停用（不退款），
+在线批次依赖链与交片链路随之受限；裁决驳回即恢复，确认缺陷则永久停用
+并把指定金额退回原赠额的 available（原扣费单、凭据与批次账面不动）。
+
 持久化
 ======
 构造时传入 ``storage_path`` 后，每次状态变更都会把完整快照原子写入该
@@ -56,6 +63,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from .batches import BatchMixin
+from .cases import CaseMixin
 from .common import (  # noqa: F401  （ re-export，保持既有导入路径可用 ）
     ConflictError,
     NotFoundError,
@@ -67,7 +75,7 @@ from .common import (  # noqa: F401  （ re-export，保持既有导入路径可
 from .delivery import DeliveryMixin
 
 
-class CreditService(BatchMixin, DeliveryMixin):
+class CreditService(BatchMixin, DeliveryMixin, CaseMixin):
     """线程安全的赠额 + 在线批次 + 交片服务；可选 JSON 文件持久化。
 
     ``lease_ttl_seconds`` 是在线批次租约的服务端期限；``now_fn`` 注入时钟
@@ -104,6 +112,8 @@ class CreditService(BatchMixin, DeliveryMixin):
         self.drafts: dict[str, dict] = {}
         self.delivery_versions: dict[str, dict] = {}
         self.delivery_state: dict[str, dict] = {}
+        # 质量投诉案件子系统状态（含裁决与退款记录）
+        self.cases: dict[str, dict] = {}
         if storage_path and os.path.exists(storage_path):
             self._load_snapshot()
 
@@ -170,7 +180,8 @@ class CreditService(BatchMixin, DeliveryMixin):
                 "account_id": account_id,
                 "project_id": project_id,
                 "amount": amount,        # 初始保留量
-                "consumed": 0,           # 已扣费（不可撤回、不可回收）
+                "consumed": 0,           # 已扣费（毛额，不可撤回、不可回收）
+                "refunded": 0,           # 质量投诉裁决退回、可重新分配的额度
                 "revoked": 0,            # 已撤回到账户余额的 available 部分
                 "created_at": _now(),
             }
@@ -381,8 +392,13 @@ class CreditService(BatchMixin, DeliveryMixin):
     def grant_view(self, grant_id: str) -> dict:
         with self._lock:
             grant = self._get_grant(grant_id)
+            refunded = grant.get("refunded", 0)
             return {
                 **dict(grant),
+                # consumed 是退款后的净额；毛额见 consumed_gross。
+                "consumed": grant["consumed"] - refunded,
+                "consumed_gross": grant["consumed"],
+                "net_consumed": grant["consumed"] - refunded,
                 "available": self._grant_available(grant_id),
                 "encumbered": self._grant_encumbered(grant_id),
                 "encumbered_credentials": self._credential_encumbered(grant_id),
@@ -461,6 +477,7 @@ class CreditService(BatchMixin, DeliveryMixin):
             "drafts": self.drafts,
             "delivery_versions": self.delivery_versions,
             "delivery_state": self.delivery_state,
+            "cases": self.cases,
         }
 
     def _persist(self) -> None:
@@ -494,6 +511,10 @@ class CreditService(BatchMixin, DeliveryMixin):
         self.delivery_versions = data.get("delivery_versions", {})
         self.delivery_state = data.get("delivery_state", {})
         self.batches = data.get("batches", {})
+        self.cases = data.get("cases", {})
+        # 旧快照没有退款字段：视为 0，保证既有快照可直接加载。
+        for grant in self.grants.values():
+            grant.setdefault("refunded", 0)
         # 租约期限以快照内保存的为准；旧快照（schema 1）缺省时沿用构造默认。
         if "lease_ttl_seconds" in data:
             self.lease_ttl_seconds = data["lease_ttl_seconds"]
@@ -549,16 +570,21 @@ class CreditService(BatchMixin, DeliveryMixin):
         return total
 
     def _grant_available(self, grant_id: str) -> int:
+        """退款额度重新进入可分配池：available 随 refunded 增加。"""
         grant = self.grants[grant_id]
         return (
             grant["amount"]
             - grant["consumed"]
             - grant["revoked"]
+            + grant.get("refunded", 0)
             - self._grant_encumbered(grant_id)
         )
 
     def _grant_total(self, grant_id: str) -> int:
-        """该赠额仍占用账户余额的部分（consumed + available + encumbered）。"""
+        """该赠额仍占用账户余额的部分（consumed 毛额 + available + encumbered）。
+
+        退款额度重新回到可分配池，但仍属于该赠额对账户余额的占用。
+        """
         grant = self.grants[grant_id]
         return grant["amount"] - grant["revoked"]
 
@@ -587,16 +613,21 @@ class CreditService(BatchMixin, DeliveryMixin):
                 grants = [g for g in self.grants.values() if g["account_id"] == account_id]
                 total = 0
                 for grant in grants:
+                    # 退款净额计入可分配池；退款前的存储没有 refunded 字段（视为 0）。
+                    grant.setdefault("refunded", 0)
                     available = self._grant_available(grant["id"])
                     encumbered = self._grant_encumbered(grant["id"])
                     assert available >= 0, f"grant {grant['id']} available 为负"
                     assert encumbered >= 0, f"grant {grant['id']} encumbered 为负"
-                    # available + encumbered + consumed == amount - revoked
+                    assert grant["refunded"] <= grant["consumed"], (
+                        f"grant {grant['id']} 退款超过已扣费用"
+                    )
+                    # available + encumbered + (consumed - refunded) == amount - revoked
                     assert (
-                        available + encumbered + grant["consumed"]
+                        available + encumbered + grant["consumed"] - grant["refunded"]
                         == grant["amount"] - grant["revoked"]
                     ), f"grant {grant['id']} 三态资金不平"
-                    total += available + encumbered + grant["consumed"]
+                    total += available + encumbered + grant["consumed"] - grant["refunded"]
                 assert total <= account["balance"], f"账户 {account_id} 超支"
                 assert self._account_available_balance(account_id) >= 0
 

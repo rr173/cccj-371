@@ -41,6 +41,16 @@
     及其结算单（扣费单）。撤销候选后，当前版本若包含它，整套成片立即
     暂停对接收方交付，直到符合条件的新版发布；发布与撤销绝不改动
     原扣费单或赠额。
+
+质量投诉停用
+    被投诉立案（pending）或裁决确认缺陷（upheld）的产物停用期间：
+
+    * 成片选用了停用产物，或选材（直接/间接）上游有停用产物 → 暂停接收方取片；
+      「上游」沿候选登记的上游关系回溯，并识别在线候选实际使用的批次前置
+      产物（即使那些前置产物未登记为候选）；
+    * 同样受影响的草稿拒绝发布（409 ``artifact_suspended``）；
+    * 驳回后，前一次交片在没有其他停发原因（如审片撤销）时自动恢复；
+    * 处理一个案件不会解除其他案件造成的停用（停用集合是各案件派生的并集）。
 """
 
 from __future__ import annotations
@@ -229,26 +239,6 @@ class DeliveryMixin:
             cand["status"] = "revoked"
             cand["revoked_at"] = _now()
             cand["revoke_reason"] = reason or "artifact_revoked"
-
-            state = self._delivery_state(cand["project_id"])
-            current = (
-                self.delivery_versions.get(state["current_version_id"])
-                if state["current_version_id"]
-                else None
-            )
-            # 入选集合对上游封闭（发布时的一致性检查保证），
-            # 因此“版本包含该候选”等价于它出现在选材值中。
-            if current is not None and candidate_id in current["selections"].values():
-                state["suspended"] = True
-                if state["suspension"] is None:
-                    state["suspension"] = {
-                        "reason": "candidate_revoked",
-                        "since": _now(),
-                        "blocking_candidate_ids": [],
-                    }
-                blocking = state["suspension"]["blocking_candidate_ids"]
-                if candidate_id not in blocking:
-                    blocking.append(candidate_id)
             self._persist()
             return dict(cand)
 
@@ -400,9 +390,8 @@ class DeliveryMixin:
             }
             state = self._delivery_state(project_id)
             state["current_version_id"] = version_id
-            # 新版通过了全部资格与一致性检查 → 符合交付条件，解除停发。
-            state["suspended"] = False
-            state["suspension"] = None
+            # 停发状态不在此固化：接收方视图始终由当前版本的实际选材
+            # （停用产物 / 已撤销候选）实时派生，避免出现部分生效的中间态。
 
             draft["status"] = "published"
             draft["published_at"] = _now()
@@ -418,21 +407,31 @@ class DeliveryMixin:
     def delivery_status(self, project_id: str) -> dict:
         """接收方视图：当前可交付的版本，或暂停交付的状态。
 
-        与发布/撤销共用同一把锁：接收方只会看到某个真实交片版本
-        或暂停交付的状态，绝不看到中间态。
+        与发布/撤销/立案共用同一把锁：接收方只会看到某个真实交片版本
+        或暂停交付的状态，绝不看到中间态。停发原因由「当前版本实际
+        受影响的选材」派生：
+
+        * 选用了停用产物（候选产物，或批次候选实际使用的停用前置产物）；
+        * 选材（直接/间接）上游有停用产物；
+        * 已撤销的候选。
+
+        任一原因都暂停交付；只有全部原因消除（如案件驳回、且没有其他
+        停发原因）才恢复。
         """
         with self._lock:
             self._get_project(project_id)
             state = self._delivery_state(project_id)
             if state["current_version_id"] is None:
                 return {"project_id": project_id, "status": "none", "version": None}
-            if state["suspended"]:
+            current = self.delivery_versions[state["current_version_id"]]
+            affected = self._version_affected_artifacts(current)
+            if affected["suspended"]:
                 return {
                     "project_id": project_id,
                     "status": "suspended",
                     "version": None,
                     "last_version_id": state["current_version_id"],
-                    "suspension": dict(state["suspension"] or {}),
+                    "suspension": affected,
                 }
             return {
                 "project_id": project_id,
@@ -486,12 +485,14 @@ class DeliveryMixin:
                 )
             state = self._delivery_state(version["project_id"])
             is_current = state["current_version_id"] == version_id
+            suspension = self._version_suspension(version) if is_current else None
             return {
                 **dict(version),
                 "selections": dict(version["selections"]),
                 "items": items,
                 "is_current": is_current,
-                "delivery_suspended": bool(is_current and state["suspended"]),
+                "delivery_suspended": bool(is_current and suspension["blocked"]),
+                "suspension": suspension if is_current else None,
             }
 
     # ------------------------------------------------------------------ #
@@ -611,6 +612,15 @@ class DeliveryMixin:
                 "上下游产物版本不一致：候选制作时用到的上游产物必须原样入选",
                 {"reason": "upstream_mismatch", "mismatches": mismatches},
             )
+
+        # 5) 产物停用：选了停用产物，或其（直接/间接）上游有停用产物的草稿
+        #    一律拒绝发布；驳回后同一草稿可重新发布。
+        affected = self._selections_affected_artifacts(merged)
+        if affected["blocked"]:
+            raise ConflictError(
+                "成片选用了质量投诉停用的产物，拒绝发布同样受影响的草稿",
+                {"reason": "artifact_suspended", "suspension": affected},
+            )
         return merged
 
     def _upstream_closure(self, candidate_id: str) -> list[str]:
@@ -628,6 +638,183 @@ class DeliveryMixin:
             if upstream is not None:
                 stack.extend(upstream["upstream_candidate_ids"])
         return seen
+
+    # ------------------------------------------------------------------ #
+    # 内部：质量投诉停用的派生（不落盘，与案件状态实时一致）
+    # ------------------------------------------------------------------ #
+
+    def _candidate_charge(self, candidate_id: str) -> Optional[dict]:
+        cand = self.candidates.get(candidate_id)
+        if cand is None:
+            return None
+        return self.charges.get(cand["charge_id"])
+
+    def _batch_prerequisite_charges(self, batch_id: str, task_key: str) -> list[dict]:
+        """在线批次任务的（间接）前置产物扣费单（含未登记为候选的前置）。"""
+        batch = self.batches.get(batch_id)
+        if batch is None or task_key not in batch["tasks"]:
+            return []
+        return self._task_ancestor_charges(batch, batch["tasks"][task_key])
+
+    def _usage_artifact_refs(self, candidate_id: str) -> list[dict]:
+        """候选实际使用的全部上游产物引用（登记上游闭包 + 批次前置产物）。
+
+        返回每项 ``{artifact_ref, candidate_id?, charge_id, item_id?, source}``。
+        - ``source="candidate_upstream"``：登记在候选上游关系中的直接/间接候选；
+        - ``source="batch_prerequisite"``：在线产物实际使用的批次前置产物，
+          即使那些前置产物未登记为候选也要识别（含上游候选的批次前置）。
+        """
+        usages: list[dict] = []
+        seen: set[tuple[Optional[str], Optional[str]]] = set()
+
+        def add(ref, cand_id, charge_id, item_id, source):
+            key = (cand_id, charge_id)
+            if key in seen:
+                return
+            seen.add(key)
+            usages.append(
+                {
+                    "artifact_ref": ref,
+                    "candidate_id": cand_id,
+                    "charge_id": charge_id,
+                    "item_id": item_id,
+                    "source": source,
+                }
+            )
+
+        def add_batch_prerequisites(cand_id: str) -> None:
+            charge = self._candidate_charge(cand_id)
+            if charge is None or not charge.get("batch_id") or not charge.get("lease_id"):
+                return
+            batch = self.batches.get(charge["batch_id"])
+            lease = batch["leases"].get(charge["lease_id"]) if batch else None
+            if lease is None:
+                return
+            for prerequisite in self._batch_prerequisite_charges(
+                batch["id"], lease["task_key"]
+            ):
+                add(
+                    prerequisite.get("artifact_ref"),
+                    None,
+                    prerequisite["id"],
+                    None,
+                    "batch_prerequisite",
+                )
+
+        # 1) 登记的上游候选（直接 + 间接）
+        for upstream_id in self._upstream_closure(candidate_id):
+            upstream = self.candidates.get(upstream_id)
+            if upstream is None:
+                continue
+            add(
+                upstream["artifact_ref"],
+                upstream_id,
+                upstream["charge_id"],
+                upstream["item_id"],
+                "candidate_upstream",
+            )
+        # 2) 在线产物实际使用的批次前置产物（被选候选自身，及全部上游候选）
+        add_batch_prerequisites(candidate_id)
+        for upstream_id in self._upstream_closure(candidate_id):
+            add_batch_prerequisites(upstream_id)
+        return usages
+
+    def _suspension_report(self, blocked: list[dict], revoked: list[dict]) -> dict:
+        """把受影响的选材归并成接收方/发布失败可读的停发原因。"""
+        case_ids: list[str] = []
+        candidate_ids: list[str] = []
+        artifact_refs: list[str] = []
+        for entry in blocked:
+            for case_id in entry["case_ids"]:
+                if case_id not in case_ids:
+                    case_ids.append(case_id)
+            for ref in entry["artifact_refs"]:
+                if ref not in artifact_refs:
+                    artifact_refs.append(ref)
+            cand_id = entry.get("candidate_id")
+            if cand_id and cand_id not in candidate_ids:
+                candidate_ids.append(cand_id)
+        if revoked:
+            reason = "candidate_revoked"
+        elif blocked:
+            reason = "artifact_suspended"
+        else:
+            reason = None
+        return {
+            "reason": reason,
+            "suspended": bool(blocked or revoked),
+            "blocked_candidate_ids": candidate_ids,
+            "blocking_candidate_ids": [r["candidate_id"] for r in revoked],
+            "suspended_artifact_refs": artifact_refs,
+            "blocking_case_ids": sorted(case_ids),
+            "blocked_refs": blocked,
+            "blocked": blocked,
+            "revoked_candidates": revoked,
+        }
+
+    def _version_suspension(self, version: dict) -> dict:
+        """当前交片版本实际受影响的选材（停用产物 + 已撤销候选）。
+
+        ``blocked`` 非空表示接收方停止取片；全部原因消除后即可恢复。
+        """
+        return self._selections_suspension(version["selections"])
+
+    def _selections_suspension(self, selections: dict) -> dict:
+        blocked: list[dict] = []
+        revoked: list[dict] = []
+        suspended = self._suspended_artifact_refs()
+        for item_id, candidate_id in selections.items():
+            cand = self.candidates.get(candidate_id)
+            if cand is not None and cand["status"] == "revoked":
+                revoked.append({"item_id": item_id, "candidate_id": candidate_id})
+
+            def as_hits(usage):
+                ref = usage["artifact_ref"]
+                ref_cases = suspended.get(ref) if ref else None
+                if not ref_cases:
+                    return None
+                return {
+                    "artifact_ref": ref,
+                    "case_ids": sorted(ref_cases),
+                    "source": usage["source"],
+                    "charge_id": usage["charge_id"],
+                    "upstream_candidate_id": usage["candidate_id"],
+                }
+
+            hits: list[dict] = []
+            # 被选候选自身产物停用
+            own_ref = cand["artifact_ref"] if cand else None
+            own_cases = suspended.get(own_ref) if own_ref else None
+            if own_cases:
+                hits.append(
+                    {
+                        "artifact_ref": own_ref,
+                        "case_ids": sorted(own_cases),
+                        "source": "selected_candidate",
+                        "charge_id": cand["charge_id"] if cand else None,
+                        "upstream_candidate_id": None,
+                    }
+                )
+            # （直接/间接）上游产物停用：登记上游闭包 + 批次前置产物
+            for usage in self._usage_artifact_refs(candidate_id):
+                hit = as_hits(usage)
+                if hit is not None:
+                    hits.append(hit)
+            if hits:
+                blocked.append(
+                    {
+                        "item_id": item_id,
+                        "candidate_id": candidate_id,
+                        "artifact_ref": own_ref,
+                        "case_ids": sorted({c for h in hits for c in h["case_ids"]}),
+                        "artifact_refs": [h["artifact_ref"] for h in hits],
+                        "hits": hits,
+                    }
+                )
+        return self._suspension_report(blocked, revoked)
+    # 两个名字保留可读性与向后兼容
+    _version_affected_artifacts = _version_suspension
+    _selections_affected_artifacts = _selections_suspension
 
     # ------------------------------------------------------------------ #
     # 内部：实体存取
